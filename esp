@@ -1,0 +1,442 @@
+--[[
+    RAINBOW ESP + SKELETON + RED LASER AIMBOT + FOV CIRCLE (Optimized & Fixed)
+    - Fixed loop death when target dies while aiming
+    - Added pcall to RenderStepped to prevent permanent crashes
+    - Added ForceField check (won't aim at newly respawned invincible players)
+    - Tracer removed
+]]
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer      = Players.LocalPlayer
+local Camera           = workspace.CurrentCamera
+
+local HoldingLMB = false
+local Beam, Att0, Att1 = nil, nil, nil
+local FOV_RADIUS = 350
+
+-- ===== AIM CONFIG =====
+local AIM_SMOOTH    = 0.28
+local AIM_JITTER    = 0.004
+local AIM_FOV_LIMIT = 350
+local DIST_WEIGHT   = 0.1
+
+-- ===== WEAPON CONFIG =====
+local WEAPON_HOOK_NAMES = {
+    -- recoil = { "Recoil", "ApplyRecoil" },
+    -- spread = { "SetSpread", "ApplySpread" },
+    -- drop   = { "ProjectileGravity", "SetBulletDrop" },
+}
+
+local NoRecoilEnabled     = true
+local NoSpreadEnabled     = true
+local NoBulletDropEnabled = true
+
+-- ===== RAYCAST CONFIG =====
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+raycastParams.IgnoreWater = true
+
+-- ==================== SCREEN GUI ====================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "ESPGui"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 999
+screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ==================== RAINBOW ====================
+local START_TICK = os.clock()
+local function getRainbow(t)
+    local freq = 1.8
+    return Color3.new(
+        math.sin(freq * t) * 0.5 + 0.5,
+        math.sin(freq * t + 2.1) * 0.5 + 0.5,
+        math.sin(freq * t + 4.2) * 0.5 + 0.5
+    )
+end
+
+-- ==================== GUI HELPERS ====================
+local ESPObjects = {}
+local SkeletonLines = {}
+
+local function createLine()
+    local line = Instance.new("Frame")
+    line.BorderSizePixel = 0
+    line.BackgroundColor3 = Color3.new(1, 1, 1)
+    line.AnchorPoint = Vector2.new(0.5, 0.5)
+    line.Visible = false
+    line.Parent = screenGui
+    return line
+end
+
+local function createESPElements()
+    local box = {
+        Top    = createLine(),
+        Bottom = createLine(),
+        Left   = createLine(),
+        Right  = createLine(),
+    }
+    local name = Instance.new("TextLabel")
+    name.BackgroundTransparency = 1
+    name.TextColor3 = Color3.new(1, 1, 1)
+    name.Font = Enum.Font.Code
+    name.TextSize = 15
+    name.TextStrokeTransparency = 0.5
+    name.Visible = false
+    name.Parent = screenGui
+    local healthBG = createLine()
+    local healthFG = createLine()
+    return { Box = box, Name = name, HealthBG = healthBG, HealthFG = healthFG }
+end
+
+-- ==================== FOV CIRCLE ====================
+local FOVCircle = Instance.new("Frame")
+FOVCircle.Name = "FOVRing"
+FOVCircle.Size = UDim2.new(0, FOV_RADIUS * 2, 0, FOV_RADIUS * 2)
+FOVCircle.BackgroundTransparency = 1
+FOVCircle.BorderSizePixel = 0
+FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FOVCircle.Position = UDim2.new(0.5, 0, 0.5, 0)
+FOVCircle.Visible = true
+FOVCircle.Parent = screenGui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(1, 0)
+corner.Parent = FOVCircle
+
+local FOVStroke = Instance.new("UIStroke")
+FOVStroke.Thickness = 2
+FOVStroke.Color = Color3.new(1, 1, 1)
+FOVStroke.Transparency = 0.1
+FOVStroke.Parent = FOVCircle
+
+-- ==================== SKELETON ====================
+local SkeletonConnections = {
+    R15 = {
+        {"Head","UpperTorso"}, {"UpperTorso","LowerTorso"},
+        {"LowerTorso","LeftUpperLeg"}, {"LeftUpperLeg","LeftLowerLeg"},
+        {"LowerTorso","RightUpperLeg"}, {"RightUpperLeg","RightLowerLeg"},
+        {"UpperTorso","LeftUpperArm"}, {"LeftUpperArm","LeftLowerArm"}, {"LeftLowerArm","LeftHand"},
+        {"UpperTorso","RightUpperArm"}, {"RightUpperArm","RightLowerArm"}, {"RightLowerArm","RightHand"},
+    },
+    R6 = {
+        {"Head","Torso"},
+        {"Torso","Left Arm"}, {"Torso","Right Arm"},
+        {"Torso","Left Leg"}, {"Torso","Right Leg"},
+    },
+}
+
+local function initSkeleton(plr)
+    if SkeletonLines[plr] then return end
+    SkeletonLines[plr] = {}
+    for i = 1, #SkeletonConnections.R15 do
+        SkeletonLines[plr][i] = createLine()
+    end
+end
+
+local function updateLine(line, from, to, color, thickness)
+    local dx = to.X - from.X
+    local dy = to.Y - from.Y
+    local distance = math.sqrt(dx * dx + dy * dy)
+    local midX = (from.X + to.X) / 2
+    local midY = (from.Y + to.Y) / 2
+    line.Position = UDim2.new(0, midX, 0, midY)
+    line.Size = UDim2.new(0, distance, 0, thickness or 2)
+    line.Rotation = math.deg(math.atan2(dy, dx))
+    line.BackgroundColor3 = color
+    line.Visible = true
+end
+
+local function updateSkeleton(plr, rainbow)
+    local lines = SkeletonLines[plr]
+    if not lines then return end
+    for i = 1, #lines do lines[i].Visible = false end
+
+    local char = plr.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return end
+
+    local conns = (hum.RigType == Enum.HumanoidRigType.R15) and SkeletonConnections.R15 or SkeletonConnections.R6
+    for i, conn in ipairs(conns) do
+        local line = lines[i]
+        if line then
+            local p1 = char:FindFirstChild(conn[1])
+            local p2 = char:FindFirstChild(conn[2])
+            if p1 and p2 then
+                local s1, vis1 = Camera:WorldToViewportPoint(p1.Position)
+                local s2, vis2 = Camera:WorldToViewportPoint(p2.Position)
+                if vis1 and vis2 then
+                    updateLine(line, Vector2.new(s1.X, s1.Y), Vector2.new(s2.X, s2.Y), rainbow, 2.3)
+                end
+            end
+        end
+    end
+end
+
+local function hideESP(data)
+    for _, line in pairs(data.Box) do line.Visible = false end
+    data.Name.Visible = false
+    data.HealthBG.Visible = false
+    data.HealthFG.Visible = false
+end
+
+local function cleanupPlayer(plr)
+    if ESPObjects[plr] then
+        local data = ESPObjects[plr]
+        for _, line in pairs(data.Box) do line:Destroy() end
+        data.Name:Destroy()
+        data.HealthBG:Destroy()
+        data.HealthFG:Destroy()
+        ESPObjects[plr] = nil
+    end
+    if SkeletonLines[plr] then
+        for _, line in pairs(SkeletonLines[plr]) do line:Destroy() end
+        SkeletonLines[plr] = nil
+    end
+end
+
+-- ==================== WEAPON HOOKS ====================
+local function installNamecallHook()
+    if not (getrawmetatable and hookmetamethod and getnamecallmethod) then return end
+    local ok, mt = pcall(getrawmetatable, game)
+    if not ok or not mt then return end
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+        local method = getnamecallmethod()
+        if type(method) == "string" then
+            if NoRecoilEnabled and WEAPON_HOOK_NAMES.recoil then
+                for _, n in ipairs(WEAPON_HOOK_NAMES.recoil) do
+                    if method == n then return nil end
+                end
+            end
+            if NoSpreadEnabled and WEAPON_HOOK_NAMES.spread then
+                for _, n in ipairs(WEAPON_HOOK_NAMES.spread) do
+                    if method == n then return nil end
+                end
+            end
+            if NoBulletDropEnabled and WEAPON_HOOK_NAMES.drop then
+                for _, n in ipairs(WEAPON_HOOK_NAMES.drop) do
+                    if method == n then return nil end
+                end
+            end
+        end
+        return oldNamecall(self, ...)
+    end)
+end
+installNamecallHook()
+
+-- ==================== PER-PLAYER PROCESSOR ====================
+local function processPlayer(plr, rainbow, center)
+    if plr == LocalPlayer then return false, nil, math.huge end
+
+    local char = plr.Character
+    if not char then
+        local data = ESPObjects[plr]; if data then hideESP(data) end
+        updateSkeleton(plr, rainbow); return true, nil, math.huge
+    end
+
+    local hum  = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local head = char:FindFirstChild("Head")
+
+    -- 如果敵人死亡、或剛重生正在無敵狀態(ForceField)，都不畫不鎖
+    if not (hum and root and head and hum.Health > 0) or char:FindFirstChildOfClass("ForceField") then
+        local data = ESPObjects[plr]; if data then hideESP(data) end
+        updateSkeleton(plr, rainbow); return true, nil, math.huge
+    end
+
+    local headScreen, headVisible = Camera:WorldToViewportPoint(head.Position)
+    if not headVisible then
+        local data = ESPObjects[plr]; if data then hideESP(data) end
+        updateSkeleton(plr, rainbow); return true, nil, math.huge
+    end
+
+    local isAimCandidate = true
+    local screenDist = (Vector2.new(headScreen.X, headScreen.Y) - center).Magnitude
+    
+    if screenDist > AIM_FOV_LIMIT then
+        isAimCandidate = false
+    end
+
+    if isAimCandidate then
+        local origin = Camera.CFrame.Position
+        local dir = head.Position - origin
+        local rayResult = workspace:Raycast(origin, dir, raycastParams)
+        
+        if rayResult and not rayResult.Instance:IsDescendantOf(char) then
+            isAimCandidate = false
+        end
+    end
+
+    local finalScore = math.huge
+    if isAimCandidate then
+        local dist3D = (Camera.CFrame.Position - head.Position).Magnitude
+        finalScore = screenDist + (dist3D * DIST_WEIGHT)
+    end
+
+    local data = ESPObjects[plr]
+    if not data then
+        data = createESPElements()
+        ESPObjects[plr] = data
+    end
+    initSkeleton(plr)
+
+    local rootScreen, rootVisible = Camera:WorldToViewportPoint(root.Position)
+    if not rootVisible then
+        hideESP(data); updateSkeleton(plr, rainbow)
+        return true, head, finalScore
+    end
+
+    local topY = headScreen.Y - 15
+    local botY = rootScreen.Y + 15
+    local boxH = botY - topY
+    local boxW = boxH * 0.55
+    
+    if boxW < 10 then boxW = 10 end
+    if boxH > 2000 or boxW > 2000 then
+        hideESP(data); updateSkeleton(plr, rainbow)
+        return true, head, finalScore
+    end
+
+    local slimX = headScreen.X - (boxW / 2)
+    local minY = topY
+    local maxY = botY
+    local slimW = boxW
+    local healthPct = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+    local healthLen = boxH * healthPct
+    local thickness = 2
+
+    updateLine(data.Box.Top,    Vector2.new(slimX, minY),         Vector2.new(slimX + slimW, minY), rainbow, thickness)
+    updateLine(data.Box.Bottom, Vector2.new(slimX, maxY),         Vector2.new(slimX + slimW, maxY), rainbow, thickness)
+    updateLine(data.Box.Left,   Vector2.new(slimX, minY),         Vector2.new(slimX, maxY),         rainbow, thickness)
+    updateLine(data.Box.Right,  Vector2.new(slimX + slimW, minY), Vector2.new(slimX + slimW, maxY), rainbow, thickness)
+
+    data.Name.Text = plr.Name
+    data.Name.Position = UDim2.new(0, slimX + slimW / 2, 0, minY - 22)
+    data.Name.TextColor3 = rainbow
+    data.Name.Visible = true
+
+    updateLine(data.HealthBG, Vector2.new(slimX - 6, minY), Vector2.new(slimX - 6, maxY), Color3.new(0, 0, 0), 4)
+    updateLine(data.HealthFG, Vector2.new(slimX - 6, maxY), Vector2.new(slimX - 6, maxY - healthLen), rainbow, 2)
+
+    updateSkeleton(plr, rainbow)
+
+    return true, head, finalScore
+end
+
+-- ==================== MAIN LOOP ====================
+RunService.RenderStepped:Connect(function()
+    -- 用 pcall 包住整段，保證就算報錯也不會讓整個迴圈死掉
+    local success, err = pcall(function()
+        if not screenGui.Parent then
+            screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+        end
+
+        local filterList = { Camera }
+        if LocalPlayer.Character then
+            table.insert(filterList, LocalPlayer.Character)
+        end
+        raycastParams.FilterDescendantsInstances = filterList
+
+        local now = os.clock() - START_TICK
+        local rainbow = getRainbow(now)
+        local viewportSize = Camera.ViewportSize
+        local center = Vector2.new(viewportSize.X / 2, viewportSize.Y / 2)
+
+        FOVStroke.Color = rainbow
+
+        local closestTarget = nil
+        local lowestScore = math.huge
+        local aliveSet = {}
+
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local isAlive, aimTarget, score = processPlayer(plr, rainbow, center)
+            if isAlive then
+                aliveSet[plr] = true
+                if aimTarget and score < lowestScore then
+                    lowestScore = score
+                    closestTarget = aimTarget
+                end
+            end
+        end
+
+        for plr in pairs(ESPObjects) do
+            if not aliveSet[plr] then cleanupPlayer(plr) end
+        end
+        for plr in pairs(SkeletonLines) do
+            if not aliveSet[plr] then cleanupPlayer(plr) end
+        end
+
+        -- 檢查目標是否還活著（避免敵人死亡瞬間報錯崩潰）
+        if HoldingLMB and closestTarget and closestTarget.Parent then
+            local camPos = Camera.CFrame.Position
+            local targetPos = closestTarget.Position
+            if AIM_JITTER > 0 then
+                targetPos = targetPos + Vector3.new(
+                    (math.random() - 0.5) * AIM_JITTER * 100,
+                    (math.random() - 0.5) * AIM_JITTER * 100,
+                    (math.random() - 0.5) * AIM_JITTER * 100
+                )
+            end
+            local goal = CFrame.new(camPos, targetPos)
+            local smooth = math.clamp(1 - AIM_SMOOTH, 0.01, 1)
+            Camera.CFrame = Camera.CFrame:Lerp(goal, smooth)
+
+            -- Beam 重建防護
+            if not Beam or not Beam.Parent or not Att0 or not Att0.Parent then
+                if Beam then Beam:Destroy() end
+                if Att0 then Att0:Destroy() end
+                if Att1 then Att1:Destroy() end
+                
+                Beam = Instance.new("Beam")
+                Att0 = Instance.new("Attachment", Camera)
+                Att1 = Instance.new("Attachment", Camera)
+                Beam.Attachment0 = Att0
+                Beam.Attachment1 = Att1
+                Beam.Color = ColorSequence.new(Color3.fromRGB(255, 50, 50))
+                Beam.Width0 = 0.25
+                Beam.Width1 = 0.25
+                Beam.FaceCamera = true
+                Beam.Transparency = NumberSequence.new(0.25)
+                Beam.LightEmission = 1
+                Beam.Parent = Camera
+            end
+            Att0.WorldPosition = Camera.CFrame.Position
+            Att1.WorldPosition = closestTarget.Position
+        else
+            if Beam then
+                Beam:Destroy()
+                Att0:Destroy()
+                Att1:Destroy()
+                Beam, Att0, Att1 = nil, nil, nil
+            end
+        end
+    end)
+
+    if not success and err then
+        warn("[V] Render loop error: " .. tostring(err))
+    end
+end)
+
+-- ==================== INPUT ====================
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        HoldingLMB = true
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        HoldingLMB = false
+    end
+end)
+
+UserInputService.WindowFocusReleased:Connect(function()
+    HoldingLMB = false
+end)
+
+Players.PlayerRemoving:Connect(cleanupPlayer)
